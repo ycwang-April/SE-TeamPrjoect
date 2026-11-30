@@ -16,6 +16,7 @@ export interface DesignHandoffReceipt {
 }
 export interface DesignHandoffResult {created: boolean; receipt: DesignHandoffReceipt}
 const same = (a: unknown, b: unknown) => JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
+const goalInputOf = ({id: _id, workflowId: _workflowId, updatedAt: _updatedAt, ...input}: WorkflowDetailSnapshot['goalSpec']) => input;
 
 export function verifyPmReceipt(source: DesignPmInput, detail: WorkflowDetailSnapshot | null, workflowId: string): HandoffDiagnostic[] {
   const diagnostics: HandoffDiagnostic[] = [];
@@ -23,35 +24,54 @@ export function verifyPmReceipt(source: DesignPmInput, detail: WorkflowDetailSna
   if (!detail) return [{code: 'missing_workflow', path: 'workflow', message: '工作流回执暂不可读，请按原交接键查询'}];
   if (detail.workflow.id !== workflowId || detail.workflow.workspaceId !== source.designRef.workspaceId || detail.goalSpec?.workflowId !== workflowId) add('workflow_mismatch', 'workflow', '回执未定位到选定工程中的同一工作流');
   if (!detail.goalSpec) add('input_mismatch', 'goalSpec', '返回的 GoalSpec 缺失');
-  else {
-    const {id: _id, workflowId: _wf, updatedAt: _updated, ...goalInput} = detail.goalSpec;
-    if (!same(goalInput, source.goalSpec)) add('input_mismatch', 'goalSpec', '返回的 GoalSpec 未完整保留本次结构化输入');
-  }
+  else if (!same(goalInputOf(detail.goalSpec), source.goalSpec)) add('input_mismatch', 'goalSpec', '返回的 GoalSpec 未完整保留本次结构化输入');
   const report = detail.pmReport;
   if (!report) {add('missing_pm_report', 'pmReport', 'PM 报告缺失，交接待核查；请查询原工作流，避免重新创建'); return diagnostics;}
   if (typeof report.id !== 'string' || !report.id.trim() || report.workflowId !== workflowId) add('pm_report_mismatch', 'pmReport', 'PM 报告编号缺失或不属于同一工作流');
   if (!same(report.detectedModules, source.goalSpec.modules)) add('module_mismatch', 'pmReport.detectedModules', 'PM 检测模块与本次确认设计不一致');
   if (!Array.isArray(detail.nodes) || !Array.isArray(detail.edges) || !detail.validation || detail.validation.workflowId !== workflowId) add('incomplete_graph', 'workflow', '图或校验回执缺失，或未绑定本次工作流');
-  if (!Array.isArray(report.slices) || report.slices.some(s => !s || !Array.isArray(s.requirementRefs) || !Array.isArray(s.fileScope))) {
+  if (!Array.isArray(report.slices) || report.slices.some(s => !s || !Array.isArray(s.requirementRefs) || !Array.isArray(s.fileScope) ||
+    (s.readOnlyArtifacts !== undefined && !Array.isArray(s.readOnlyArtifacts)))) {
     add('invalid_slices', 'pmReport.slices', 'PM 拆分缺少需求或文件范围字段'); return diagnostics;
   }
   const required = new Set(source.goalSpec.requirements.map(r => r.code));
-  const files = new Set(source.goalSpec.modules?.flatMap(m => [...m.artifacts]) ?? []);
+  const modules = source.goalSpec.modules ?? [];
+  const writers = new Map(modules.flatMap(m => m.artifacts.map(path => [path, m] as const)));
+  const assignedWrites = new Set<string>();
   if (!report.slices.length) add('missing_slices', 'pmReport.slices', 'PM 报告未提供本次模块的拆分结果');
   report.slices.forEach((s, i) => {
     if (s.requirementRefs.some((id: string) => !required.has(id))) add('unknown_requirement', `pmReport.slices[${i}].requirementRefs`, '拆分包含输入外的需求引用');
-    if (s.fileScope.some((path: string) => !files.has(path))) add('unexpected_file_scope', `pmReport.slices[${i}].fileScope`, '拆分文件范围超出了确认设计的目标文件');
+    const scopePath = `pmReport.slices[${i}].fileScope`;
+    for (const path of s.fileScope) {
+      const owner = writers.get(path);
+      if (!owner) add('unexpected_file_scope', scopePath, `文件 ${path} 不在确认设计的写入范围内`);
+      else if (!owner.relatedFrCodes.every(id => s.requirementRefs.includes(id))) add('wrong_write_owner', scopePath, `文件 ${path} 的切片缺少写入模块的需求引用`);
+      if (assignedWrites.has(path)) add('duplicate_write_scope', scopePath, `文件 ${path} 被重复分配写入`);
+      assignedWrites.add(path);
+    }
+    for (const path of s.readOnlyArtifacts ?? []) {
+      if (!modules.some(m => m.readOnlyArtifacts?.includes(path) && m.relatedFrCodes.every(id => s.requirementRefs.includes(id)))) {
+        add('unexpected_read_reference', `pmReport.slices[${i}].readOnlyArtifacts`, `文件 ${path} 缺少对应的只读模块引用`);
+      }
+    }
+    const node = detail.nodes?.find(n => n.code === s.code);
+    if (!node || !same(node.fileScope, s.fileScope) || !same(node.requirementRefs, s.requirementRefs)) {
+      add('slice_graph_mismatch', `pmReport.slices[${i}]`, '实际任务的写入范围或需求引用与 PM 切片不一致');
+    }
   });
   for (const req of required) if (!report.slices.some(s => s.requirementRefs.includes(req))) add('uncovered_requirement', 'pmReport.slices', `需求 ${req} 未出现在 PM 拆分中`);
-  source.goalSpec.modules?.forEach((m, i) => {
-    if (m.artifacts.some(file => !report.slices.some(s => s.fileScope.includes(file) && m.relatedFrCodes.every(r => s.requirementRefs.includes(r))))) add('uncovered_module', `modules[${i}]`, `模块 ${m.name} 的需求与文件没有被同一 PM 切片覆盖`);
+  modules.forEach((m, i) => {
+    const covered = report.slices.some(s => m.relatedFrCodes.every(r => s.requirementRefs.includes(r)) &&
+      m.artifacts.every(path => s.fileScope.includes(path)) &&
+      (m.readOnlyArtifacts ?? []).every(path => s.readOnlyArtifacts?.includes(path)));
+    if (!covered) add('uncovered_module', `modules[${i}]`, `模块 ${m.name} 的需求、写入文件和只读引用没有被同一 PM 切片覆盖`);
   });
   return diagnostics;
 }
 
 export class DesignHandoffService {
   constructor(private readonly store: OrchestratorStore, private readonly reviews: DesignReviewService,
-    private readonly designs: DesignService, private readonly planner: Pick<WorkflowPlannerEngine, 'importStructuredRequirements' | 'getWorkflowDetail'>) {
+    private readonly designs: DesignService, private readonly planner: Pick<WorkflowPlannerEngine, 'importStructuredRequirements' | 'getWorkflowDetail' | 'replanFromGoalSpec'>) {
     const columns = new Set(store.db.prepare("PRAGMA table_info('design_handoffs')").all().map(r => r['name']));
     for (const [name, definition] of Object.entries({content_sha256: 'TEXT', pm_report_id: 'TEXT',
       status: "TEXT NOT NULL DEFAULT 'pending_review'", diagnostics_json: "TEXT NOT NULL DEFAULT '[]'", receipt_json: 'TEXT'})) {
@@ -92,20 +112,47 @@ export class DesignHandoffService {
       });
     }
   }
-  private existing(source: DesignPmInput): DesignHandoffReceipt | null {
+  private canRepairLegacyScopes(snapshot: DesignRevision, source: DesignPmInput, workflow: WorkflowDetailSnapshot,
+    original: WorkflowDetailSnapshot | null, diagnostics: HandoffDiagnostic[]): boolean {
+    if (!source.goalSpec.modules?.some(m => m.readOnlyArtifacts?.length) ||
+      !original || !same(original, workflow) || !workflow.pmReport || !workflow.goalSpec ||
+      !diagnostics.length ||
+      diagnostics.some(d => !['uncovered_module', 'unexpected_file_scope'].includes(d.code)) ||
+      workflow.versions.length || workflow.workflow.currentVersionNumber || this.store.listRuns(workflow.workflow.id).length) return false;
+
+    // Reconstruct only the old file projection. All other confirmed fields must still match.
+    const legacyModules = source.goalSpec.modules.map(({readOnlyArtifacts: _reads, ...module}, i) => ({
+      ...module, artifacts: snapshot.body.modules[i]!.files.map(f => f.path),
+    }));
+    return workflow.pmReport.mode === 'structural_pm' &&
+      same(goalInputOf(workflow.goalSpec), {...source.goalSpec, modules: legacyModules}) &&
+      same(workflow.pmReport.detectedModules, legacyModules);
+  }
+  private existing(snapshot: DesignRevision, source: DesignPmInput, deferBroadcast: (publish: () => void) => void): DesignHandoffReceipt | null {
     const d = source.designRef;
     const row = this.store.db.prepare('SELECT * FROM design_handoffs WHERE design_id=? AND revision=? AND workspace_id=?').get(d.designId, d.revision, d.workspaceId);
     if (!row) return null;
     if (row['content_sha256'] && row['content_sha256'] !== d.contentSha256) throw new OrchestratorError('CONFLICT', '交接键对应的确认摘要不一致', 409);
-    let workflow: WorkflowDetailSnapshot | null = row['receipt_json'] ? JSON.parse(String(row['receipt_json'])) : null;
-    if (row['status'] !== 'received') {
-      try {workflow = this.planner.getWorkflowDetail(String(row['workflow_id']));} catch {workflow = null;}
+    const workflowId = String(row['workflow_id']);
+    const original: WorkflowDetailSnapshot | null = row['receipt_json'] ? JSON.parse(String(row['receipt_json'])) : null;
+    const storedDiagnostics: HandoffDiagnostic[] = JSON.parse(String(row['diagnostics_json']));
+    const createdAt = String(row['created_at']);
+    if (row['status'] === 'received') {
+      return {designRef: d, workflowId, pmReportId: row['pm_report_id'] as string | null,
+        status: 'received', createdAt, diagnostics: storedDiagnostics, workflow: original};
     }
-    const diagnostics = verifyPmReceipt(source, workflow, String(row['workflow_id']));
-    const receipt: DesignHandoffReceipt = {designRef: d, workflowId: String(row['workflow_id']),
+    let workflow: WorkflowDetailSnapshot | null;
+    try {workflow = this.planner.getWorkflowDetail(workflowId);} catch {workflow = null;}
+    const legacyInput = workflow?.goalSpec && !same(goalInputOf(workflow.goalSpec), source.goalSpec);
+    if (workflow && this.canRepairLegacyScopes(snapshot, source, workflow, original, storedDiagnostics)) {
+      workflow = this.planner.replanFromGoalSpec(workflowId, {source: source.goalSpec, deferBroadcast});
+    }
+    const diagnostics = verifyPmReceipt(source, workflow, workflowId);
+    const receipt: DesignHandoffReceipt = {designRef: d, workflowId,
       pmReportId: workflow?.pmReport?.id ?? null, status: diagnostics.length ? 'pending_review' : 'received',
-      createdAt: String(row['created_at']), diagnostics, workflow};
-    if (row['status'] !== 'received') this.store.db.prepare(`UPDATE design_handoffs SET content_sha256=?, pm_report_id=?, status=?, diagnostics_json=?, receipt_json=?
+      createdAt, diagnostics, workflow};
+    // Preserve the original evidence needed to distinguish a pristine legacy plan from an edited workflow.
+    if (!legacyInput || receipt.status === 'received' || !original) this.store.db.prepare(`UPDATE design_handoffs SET content_sha256=?, pm_report_id=?, status=?, diagnostics_json=?, receipt_json=?
       WHERE design_id=? AND revision=? AND workspace_id=?`).run(d.contentSha256, receipt.pmReportId, receipt.status,
       JSON.stringify(diagnostics), workflow ? JSON.stringify(workflow) : null, d.designId, d.revision, d.workspaceId);
     return receipt;
@@ -116,7 +163,7 @@ export class DesignHandoffService {
     let result: DesignHandoffResult;
     try {
       const {snapshot, source} = this.prepare(id, revision, value);
-      const existing = this.existing(source);
+      const existing = this.existing(snapshot, source, publish => notifications.push(publish));
       if (existing) result = {created: false, receipt: existing};
       else {
         this.assertSource(snapshot);
@@ -140,13 +187,18 @@ export class DesignHandoffService {
     return result;
   }
   lookup(id: string, revision: number, value: unknown): DesignHandoffReceipt {
+    const notifications: Array<() => void> = [];
     this.store.db.exec('BEGIN IMMEDIATE');
+    let receipt: DesignHandoffReceipt;
     try {
-      const {source} = this.prepare(id, revision, value);
-      const receipt = this.existing(source);
-      if (!receipt) throw new OrchestratorError('NOT_FOUND', '此修订尚无交接记录，可按原键提交', 404);
-      this.store.db.exec('COMMIT'); return receipt;
+      const {snapshot, source} = this.prepare(id, revision, value);
+      const existing = this.existing(snapshot, source, publish => notifications.push(publish));
+      if (!existing) throw new OrchestratorError('NOT_FOUND', '此修订尚无交接记录，可按原键提交', 404);
+      receipt = existing;
+      this.store.db.exec('COMMIT');
     } catch (e) {this.store.db.exec('ROLLBACK'); throw e;}
+    for (const publish of notifications) {try {publish();} catch { /* The repair is already committed. */ }}
+    return receipt;
   }
   forWorkflow(workflowId: string): DesignHandoffReceipt {
     const row = this.store.db.prepare('SELECT design_id, revision, workspace_id, content_sha256 FROM design_handoffs WHERE workflow_id=?').get(workflowId);

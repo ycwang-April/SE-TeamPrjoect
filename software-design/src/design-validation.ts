@@ -27,6 +27,7 @@ export function validateDesign(body: DesignBody, input: DesignInputDraft): Desig
       const p = `${path}.files[${j}]`;
       if (/[\\:*?"<>|`\x00-\x1f]/.test(f.path) || f.path.split('/').some(s => !s || s === '.' || s === '..' || s.toLowerCase() === '.git') || f.path.startsWith('/')) add(p, 'unsafe_path', '文件必须为工程内具体相对路径，不接受通配符、绝对路径、Git 元数据或目录跳转');
       if (f.action === 'create' ? existing.has(f.path) : !existing.has(f.path)) add(p, 'file_action', 'create 必须是拟新增文件，modify/reuse 必须指向选定提交内已有文件');
+      // Readers may share an existing file with each other and with its sole writer.
       if (f.action !== 'reuse') {
         const key = f.path.toLowerCase();
         const owner = [...writers].find(([other]) => other === key || other.startsWith(`${key}/`) || key.startsWith(`${other}/`));

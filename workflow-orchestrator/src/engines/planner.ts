@@ -283,9 +283,15 @@ export class WorkflowPlannerEngine {
     return this.getWorkflowDetail(workflowId);
   }
 
-  replanFromGoalSpec(workflowId: string): WorkflowDetailSnapshot {
+  replanFromGoalSpec(workflowId: string, options?: {
+    readonly source: Omit<GoalSpec, 'id' | 'workflowId' | 'updatedAt'>;
+    readonly deferBroadcast: (publish: () => void) => void;
+  }): WorkflowDetailSnapshot {
     const wf = this.store.getWorkflow(workflowId);
-    const spec = this.store.getGoalSpec(workflowId);
+    const current = this.store.getGoalSpec(workflowId);
+    const spec: GoalSpec = options
+      ? {...options.source, id: current.id, workflowId, updatedAt: new Date().toISOString()}
+      : current;
     const prevNodes = this.store.listGraphNodes(workflowId);
     const prevEdges = this.store.listGraphEdges(workflowId);
     const capabilities = this.store.listCapabilities();
@@ -332,6 +338,7 @@ export class WorkflowPlannerEngine {
     });
 
     this.store.savepoint(() => {
+      if (options) this.store.saveGoalSpec(spec);
       this.store.savePmReport(report);
       this.store.replaceGraph(workflowId, planned.nodes, planned.edges);
       this.store.saveImpactReport(impact);
@@ -349,7 +356,9 @@ export class WorkflowPlannerEngine {
       });
     });
 
-    this.onBroadcast('workflow.updated', workflowId, {action: 'replanned'});
+    const publish = () => this.onBroadcast('workflow.updated', workflowId, {action: 'replanned'});
+    if (options) options.deferBroadcast(publish);
+    else publish();
     return this.getWorkflowDetail(workflowId);
   }
 

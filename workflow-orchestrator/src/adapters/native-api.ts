@@ -640,6 +640,30 @@ async function runDeterministicOfflineSynthesis(
   };
 }
 
+class NativeResponseError extends Error {
+  constructor(readonly issue: NonNullable<CapabilityInvocationResult['responseIssue']>) {
+    super(issue);
+  }
+}
+
+function textEnvelope(resp: {json: () => unknown}): Record<string, unknown> {
+  let value: unknown;
+  try {value = resp.json();} catch {throw new NativeResponseError('invalid_envelope');}
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new NativeResponseError('invalid_envelope');
+  return value as Record<string, unknown>;
+}
+
+function finishReason(value: unknown): CapabilityInvocationResult['finishReason'] {
+  switch (value) {
+    case 'stop': case 'end_turn': case 'stop_sequence': return 'completed';
+    case 'length': case 'max_tokens': return 'max_tokens';
+    case 'content_filter': case 'refusal': return 'filtered';
+    case 'tool_calls': case 'tool_use': case 'function_call': return 'tool_call';
+    case undefined: case null: return undefined;
+    default: return 'other';
+  }
+}
+
 export async function runNativeApiCapability(
   req: CapabilityInvocationRequest,
   worktrees: IGitWorktreeManager,
@@ -665,6 +689,7 @@ export async function runNativeApiCapability(
   let cachedTokens = 0;
   let outputTokens = 0;
   let finalText = '';
+  let completionReason: CapabilityInvocationResult['finishReason'];
 
   const effectiveModel =
     provider.providerId === 'opencode-go' &&
@@ -785,6 +810,7 @@ export async function runNativeApiCapability(
               Number(((Date.now() - t0) / 1000).toFixed(2)),
             ),
             errorMessage: 'Provider returned HTTP 429 rate limit',
+            providerHttpStatus: 429,
           };
         }
 
@@ -802,10 +828,11 @@ export async function runNativeApiCapability(
               Number(((Date.now() - t0) / 1000).toFixed(2)),
             ),
             errorMessage: `HTTP ${resp.status}: ${resp.text.slice(0, 300)}`,
+            providerHttpStatus: resp.status,
           };
         }
 
-        const data = resp.json() as Record<string, unknown>;
+        const data = req.textOnly ? textEnvelope(resp) : resp.json() as Record<string, unknown>;
         const usage = (data['usage'] ?? {}) as Record<string, unknown>;
         inputTokens += Number(usage['prompt_tokens'] ?? 0);
         outputTokens += Number(usage['completion_tokens'] ?? 0);
@@ -818,7 +845,16 @@ export async function runNativeApiCapability(
         const choices = (data['choices'] ?? []) as Array<
           Record<string, unknown>
         >;
-        const msg = (choices[0]?.['message'] ?? {}) as Record<string, unknown>;
+        const choice = choices[0];
+        const message = choice?.['message'];
+        if (req.textOnly && (!Array.isArray(choices) || !message || typeof message !== 'object' || Array.isArray(message))) {
+          throw new NativeResponseError('invalid_envelope');
+        }
+        const msg = (message ?? {}) as Record<string, unknown>;
+        completionReason = finishReason(choice?.['finish_reason']);
+        if (req.textOnly && msg['content'] != null && typeof msg['content'] !== 'string') {
+          throw new NativeResponseError('non_text_content');
+        }
         const text = typeof msg['content'] === 'string' ? msg['content'] : '';
         const reasoning =
           typeof msg['reasoning_content'] === 'string'
@@ -829,7 +865,7 @@ export async function runNativeApiCapability(
           Record<string, unknown>
         >;
         if (req.textOnly && toolCalls.length > 0) {
-          throw new Error('Tools are disabled for this invocation');
+          throw new NativeResponseError('unexpected_tool_call');
         }
         if (reasoning.trim()) {
           const snippet =
@@ -891,7 +927,7 @@ export async function runNativeApiCapability(
       return {
         outcome: 'completed',
         exitCode: 0,
-        finalText:
+        finalText: req.textOnly ? finalText :
           finalText ||
           (modifiedFiles.length > 0
             ? `Modified ${modifiedFiles.join(', ')} via ${effectiveModel}`
@@ -906,6 +942,7 @@ export async function runNativeApiCapability(
           Number(((Date.now() - t0) / 1000).toFixed(2)),
         ),
         errorMessage: '',
+        finishReason: completionReason,
       };
     }
 
@@ -945,15 +982,26 @@ export async function runNativeApiCapability(
           Number(((Date.now() - t0) / 1000).toFixed(2)),
         ),
         errorMessage: `Anthropic HTTP ${resp.status}: ${resp.text.slice(0, 300)}`,
+        providerHttpStatus: resp.status,
       };
     }
-    const data = resp.json() as Record<string, unknown>;
+    const data = req.textOnly ? textEnvelope(resp) : resp.json() as Record<string, unknown>;
     const usage = (data['usage'] ?? {}) as Record<string, unknown>;
     inputTokens = Number(usage['input_tokens'] ?? 0);
     outputTokens = Number(usage['output_tokens'] ?? 0);
     const contentBlocks = (data['content'] ?? []) as Array<
       Record<string, unknown>
     >;
+    completionReason = finishReason(data['stop_reason']);
+    if (req.textOnly) {
+      if (!Array.isArray(data['content']) || contentBlocks.some(b => !b || typeof b !== 'object')) {
+        throw new NativeResponseError('invalid_envelope');
+      }
+      if (contentBlocks.some(b => b['type'] === 'tool_use')) throw new NativeResponseError('unexpected_tool_call');
+      if (contentBlocks.some(b => b['type'] === 'text' && typeof b['text'] !== 'string')) {
+        throw new NativeResponseError('non_text_content');
+      }
+    }
     finalText = contentBlocks
       .filter(b => b['type'] === 'text')
       .map(b => String(b['text'] ?? ''))
@@ -965,13 +1013,14 @@ export async function runNativeApiCapability(
     return {
       outcome: 'completed',
       exitCode: 0,
-      finalText: finalText || `Completed ${req.nodeCode} via ${effectiveModel}`,
+      finalText: req.textOnly ? finalText : finalText || `Completed ${req.nodeCode} via ${effectiveModel}`,
       modifiedFiles,
       inputTokens,
       cachedTokens,
       outputTokens,
       durationSec: Math.max(0.1, Number(((Date.now() - t0) / 1000).toFixed(2))),
       errorMessage: '',
+      finishReason: completionReason,
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -985,6 +1034,8 @@ export async function runNativeApiCapability(
       outputTokens,
       durationSec: Math.max(0.1, Number(((Date.now() - t0) / 1000).toFixed(2))),
       errorMessage: msg || 'Native API request failed',
+      finishReason: completionReason,
+      ...(err instanceof NativeResponseError ? {responseIssue: err.issue} : {}),
     };
   } finally {
     clearTimeout(timeoutTimer);

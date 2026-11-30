@@ -138,6 +138,87 @@ function identify(role: string, data: Record<string, unknown>): Operation {
   return 'peers' in data ? 'critique' : 'propose';
 }
 
+test('live propose diagnoses malformed model responses and feeds actionable corrections back within three attempts', async () => {
+  using temporary = mkdtempDisposableSync(join(tmpdir(), 'hama-propose-'));
+  type Scenario = 'recover' | 'bad-reference' | 'response-shape';
+  let scenario: Scenario = 'recover';
+  let messages: Array<{system: string; feedback: string; allowed: string[]}> = [];
+  const fake = createServer(async (req, res) => {
+    const chunks = []; for await (const chunk of req) chunks.push(chunk);
+    const packet = JSON.parse(Buffer.concat(chunks).toString());
+    const system = packet.messages[0].content as string;
+    const role = /^角色：(.+?)。/.exec(system)![1]!;
+    const {context, validationFeedback} = JSON.parse(packet.messages[1].content);
+    const operation = identify(role, context);
+    let value = campusResponder({role, operation, data: context});
+    let finishReason = 'stop';
+    let content: string | null | undefined;
+    if (operation === 'propose' && role === 'product' && context.issue.baseId === 'browse') {
+      messages.push({system, feedback: validationFeedback, allowed: context.evidence.source.map((s: {id: string}) => s.id)});
+      if (scenario === 'recover' && messages.length === 1) value = {...value as object, assumptions: 'SYNTHETIC_RESPONSE_MARKER'};
+      if (scenario === 'bad-reference') value = {...value as object, sources: ['SYNTHETIC_INVALID_SOURCE']};
+      if (scenario === 'response-shape') {
+        if (messages.length === 1) content = null;
+        if (messages.length === 2) {content = '{"proposal":'; finishReason = 'length';}
+        if (messages.length === 3) content = '{"proposal": SYNTHETIC_RESPONSE_MARKER}';
+      }
+    }
+    res.writeHead(200, {'Content-Type': 'application/json'});
+    res.end(JSON.stringify({choices: [{finish_reason: finishReason, message: {
+      content: content === undefined ? JSON.stringify(value) : content,
+      ...(content === null ? {reasoning_content: 'SYNTHETIC_RESPONSE_MARKER'} : {}),
+    }}]}));
+  });
+  await new Promise<void>(resolve => fake.listen(0, '127.0.0.1', resolve));
+  const runtime = await createOrchestratorRuntime({dataDir: temporary.path, seedSample: false});
+  try {
+    runtime.vault.setApiKey('deepseek', 'fixture-secret-never-log');
+    runtime.store.updateProviderBaseUrl('deepseek', `http://127.0.0.1:${(fake.address() as {port: number}).port}/v1`);
+    for (const current of ['recover', 'bad-reference', 'response-shape'] as const) {
+      scenario = current;
+      messages = [];
+      const started = await request<RunView>(runtime, '/api/hama/runs', {...input, projectId: current, mode: 'live',
+        providerId: 'deepseek', model: 'deepseek-flash', roles: rolesDefault.slice(0, 2)}, 201);
+      const id = started.detail.run.id;
+      await decide(runtime, await wait(runtime, id, v => v.gate?.kind === 'clarification'), 'clarify', '复用已有账号。');
+      const view = await wait(runtime, id, v => current === 'recover' ? v.gate?.kind === 'approval' : v.detail.run.status === 'failed');
+      const failures = view.artifacts.filter(a => a.kind === 'model_call')
+        .map(a => a.data as {role: string; operation?: string; attempt?: number; outcome: string; diagnostic?: {code: string; path: string}})
+        .filter(a => a.role === 'product' && a.outcome === 'invalid_output');
+      assert.equal(messages.length, current === 'recover' ? 2 : 3);
+      const sentSchema = JSON.parse(messages[0]!.system.split('\n\n').at(-1)!);
+      assert.deepEqual(sentSchema.required, ['proposal', 'rationale', 'assumptions', 'sources']);
+      assert.equal(sentSchema.properties.proposal.type, 'string');
+      assert.equal(sentSchema.properties.rationale.type, 'string');
+      assert.equal(sentSchema.properties.assumptions.items.type, 'string');
+      assert.deepEqual(sentSchema.properties.sources.items.enum, messages[0]!.allowed);
+      assert.equal(messages[0]!.feedback, '');
+      assert.equal(view.baseline, null);
+      const expected = current === 'recover' ? [['schema_validation', '$.assumptions']]
+        : current === 'bad-reference' ? Array.from({length: 3}, () => ['invalid_reference', '$.sources[0]'])
+        : [['empty_response', '$'], ['truncated_response', '$'], ['json_syntax', '$']];
+      assert.deepEqual(failures.map(a => [a.diagnostic?.code, a.diagnostic?.path]), expected);
+      assert.deepEqual(failures.map(a => [a.operation, a.attempt]), expected.map((_, i) => ['propose', i + 1]));
+      assert.match(messages[1]!.feedback, current === 'recover' ? /\$\.assumptions.*array/ : current === 'bad-reference' ? /\$\.sources\[0\].*idea-1/ : /empty_response/);
+      if (current === 'response-shape') assert.match(messages[2]!.feedback, /truncated_response/);
+      if (current !== 'recover') {
+        const error = view.detail.attempts.find(a => a.status === 'failed')?.errorMessage ?? '';
+        assert.match(error, /product.*propose.*3/);
+        assert.ok(error.includes(expected.at(-1)![1]!) && error.includes(expected.at(-1)![0]!));
+      } else {
+        await decide(runtime, view, 'approve');
+        await decide(runtime, await wait(runtime, id, v => v.gate?.kind === 'confirmation'), 'confirm');
+        assert.ok((await wait(runtime, id, v => v.detail.run.status === 'succeeded')).baseline);
+      }
+      const audit = JSON.stringify({calls: failures, attempts: view.detail.attempts});
+      assert.doesNotMatch(audit, /SYNTHETIC_RESPONSE_MARKER|SYNTHETIC_INVALID_SOURCE|fixture-secret-never-log/);
+    }
+  } finally {
+    await runtime.stop();
+    await new Promise<void>(resolve => fake.close(() => resolve()));
+  }
+});
+
 function finding(severity: string) {
   return {severity, category: 'technical', problem: '容量并发待核实', reason: '关键边界缺少充分证明',
     evidence: ['idea-1'], issueIds: ['issue-capacity'], recommendation: '细化末席并发策略',

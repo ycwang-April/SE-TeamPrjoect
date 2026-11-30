@@ -5,23 +5,26 @@ type Schema<T> = {
 
 export type Validated<S> = S extends Schema<infer T> ? T : never;
 
-export class SchemaError extends Error {}
+export class SchemaError extends Error {
+  constructor(readonly expectation: string, readonly path = '$') {
+    super(`${path}: ${expectation}`);
+  }
+}
 
 function schema<T>(json: object, parse: (value: unknown, path: string) => T): Schema<T> {
   return {json, parse: (value, path = '$') => parse(value, path)};
 }
 
 function invalid(path: string, expectation: string): never {
-  throw new SchemaError(`${path}: ${expectation}`);
+  throw new SchemaError(expectation, path);
 }
 
 export function string(max = 3000, min = 1, pattern?: RegExp): Schema<string> {
   return schema({type: 'string', maxLength: max, minLength: min, ...(pattern && {pattern: pattern.source})},
     (value, path) => {
-      if (typeof value !== 'string' || value.length > max || value.trim().length < min ||
-          (pattern && !pattern.test(value))) {
-        return invalid(path, 'invalid text length or format');
-      }
+      if (typeof value !== 'string') return invalid(path, 'expected a string');
+      if (value.length > max || value.trim().length < min) return invalid(path, `expected text of ${min} to ${max} characters`);
+      if (pattern && !pattern.test(value)) return invalid(path, `expected text matching ${pattern.source}`);
       return value.trim();
     });
 }
@@ -49,7 +52,8 @@ export const boolean = schema({type: 'boolean'}, (value, path) => {
 
 export function array<T>(item: Schema<T>, min = 0, max = 24): Schema<T[]> {
   return schema({type: 'array', items: item.json, minItems: min, maxItems: max}, (value, path) => {
-    if (!Array.isArray(value) || value.length < min || value.length > max) {
+    if (!Array.isArray(value)) return invalid(path, 'expected an array');
+    if (value.length < min || value.length > max) {
       return invalid(path, `expected ${min} to ${max} items`);
     }
     return value.map((entry, i) => item.parse(entry, `${path}[${i}]`));
@@ -66,7 +70,9 @@ export function object<T extends Record<string, Schema<unknown>>>(shape: T): Sch
     const record = value as Record<string, unknown>;
     if (Object.keys(record).some(key => !Object.hasOwn(shape, key))) return invalid(path, 'unexpected property');
     return Object.fromEntries(fields.map(([key, field]) =>
-      [key, field.parse(record[key], `${path}.${key}`)])) as {[K in keyof T]: Validated<T[K]>};
+      [key, Object.hasOwn(record, key)
+        ? field.parse(record[key], `${path}.${key}`)
+        : invalid(`${path}.${key}`, 'missing required field')])) as {[K in keyof T]: Validated<T[K]>};
   });
 }
 

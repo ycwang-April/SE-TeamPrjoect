@@ -2,6 +2,7 @@ import {createHash, randomUUID} from 'node:crypto';
 import type {DatabaseSync} from 'node:sqlite';
 import type {WorkflowStepContext} from '../../workflow-orchestrator/src/engines/workflow-handler.ts';
 import {OrchestratorError} from '../../workflow-orchestrator/src/shared/errors.ts';
+import type {ModelCallAudit} from './agents.ts';
 import type {
   ApprovedRequirementsBaseline, Artifact, ArtifactRef, Decision, HumanGate, StartInput,
 } from './contracts.ts';
@@ -162,9 +163,9 @@ export class HamaRepository {
       .run(baseline.id, baseline.projectId, baseline.mode, baseline.revision, runId, JSON.stringify(baseline));
   }
 
-  logCall(context: WorkflowStepContext, role: string, model: string, retry: number, outcome: string): void {
+  logCall(context: WorkflowStepContext, audit: ModelCallAudit): void {
     // One independent subject per call keeps concurrent evaluator records distinct.
     const subject = randomUUID();
-    this.write(this.stage(context, 'model_call', {role, model, retry, outcome}, subject));
+    this.write(this.stage(context, 'model_call', audit, subject));
   }
 }
