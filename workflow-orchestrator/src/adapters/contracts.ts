@@ -59,6 +59,10 @@ export interface CapabilityInvocationResult {
   readonly outputTokens: number;
   readonly durationSec: number;
   readonly errorMessage: string;
+  /** Bounded metadata for callers that validate structured text. */
+  readonly finishReason?: 'completed' | 'max_tokens' | 'filtered' | 'tool_call' | 'other';
+  readonly responseIssue?: 'invalid_envelope' | 'non_text_content' | 'unexpected_tool_call';
+  readonly providerHttpStatus?: number;
 }
 
 export interface ICapabilityHub {

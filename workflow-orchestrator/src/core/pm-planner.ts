@@ -118,7 +118,7 @@ export function buildStructuralPmSlices(input: {
   return mergedModules.map((mod, idx) => {
     const scope = deduplicateScope(
       mod.artifacts,
-      `src/${slugifyModule(mod.name, idx + 1)}/**`,
+      mod.readOnlyArtifacts === undefined ? `src/${slugifyModule(mod.name, idx + 1)}/**` : undefined,
       usedScopes,
     );
     const reqRefs =
@@ -133,6 +133,7 @@ export function buildStructuralPmSlices(input: {
         : [goalSpec.requirements[0]?.code ?? 'FR-01'];
 
     const isSecurity = mod.layer === 'security';
+    const readOnlySlice = mod.readOnlyArtifacts !== undefined && scope.length === 0;
     return {
       code: `P2.T${idx + 1}`,
       title: mod.name.slice(0, 46),
@@ -141,8 +142,9 @@ export function buildStructuralPmSlices(input: {
       requirementRefs: finalRefs,
       dependsOnCodes: ['P1.T1'],
       assignedRole: isSecurity ? 'evaluator' : 'worker',
-      executorKind: 'agent',
+      executorKind: readOnlySlice ? 'control' : 'agent',
       fileScope: scope,
+      ...(mod.readOnlyArtifacts === undefined ? {} : {readOnlyArtifacts: mod.readOnlyArtifacts}),
       rationale: `${mod.summary} [Layer=${mod.layer}, Scope=${scope.join(', ')}]. ${termsHint}`,
     };
   });
@@ -195,6 +197,9 @@ function compactModulesToCap(
       ...target,
       summary: `${target.summary}\n+ ${extra.name}: ${extra.summary}`,
       artifacts: Array.from(new Set([...target.artifacts, ...extra.artifacts])),
+      ...(target.readOnlyArtifacts === undefined && extra.readOnlyArtifacts === undefined ? {} : {
+        readOnlyArtifacts: [...new Set([...(target.readOnlyArtifacts ?? []), ...(extra.readOnlyArtifacts ?? [])])],
+      }),
       relatedFrCodes: Array.from(
         new Set([...target.relatedFrCodes, ...extra.relatedFrCodes]),
       ),
@@ -205,11 +210,11 @@ function compactModulesToCap(
 
 function deduplicateScope(
   proposed: readonly string[],
-  fallbackGlob: string,
+  fallbackGlob: string | undefined,
   used: Set<string>,
 ): string[] {
   const unique = proposed.filter(s => s && !used.has(s));
-  const chosen = unique.length > 0 ? unique : [fallbackGlob];
+  const chosen = unique.length > 0 || !fallbackGlob ? unique : [fallbackGlob];
   for (const s of chosen) {
     used.add(s);
   }
@@ -635,8 +640,9 @@ export function planCustomizableTwinGraph(input: {
   slices.forEach((slice, index) => {
     const nodeId = makeNodeId(`p2t${index + 1}`);
     sliceNodeIds.push(nodeId);
-    const assignedCap =
-      slice.assignedRole === 'evaluator' ? evalCap : workerCap;
+    const assignedCap = slice.executorKind === 'control'
+      ? 'control:plane'
+      : slice.assignedRole === 'evaluator' ? evalCap : workerCap;
     nodes.push({
       id: nodeId,
       scopeId,
@@ -652,14 +658,14 @@ export function planCustomizableTwinGraph(input: {
       assignedRole: slice.assignedRole || 'worker',
       assignedModel: null,
       title: slice.title,
-      description: `Implement [${slice.layer}] module slice for ${slice.requirementRefs.join(', ') || allReqCodes[0]}`,
+      description: `${slice.executorKind === 'control' ? 'Record read-only references for' : 'Implement'} [${slice.layer}] module slice for ${slice.requirementRefs.join(', ') || allReqCodes[0]}`,
       planningRationale: slice.rationale,
       requirementRefs:
         slice.requirementRefs.length > 0
           ? slice.requirementRefs
           : [allReqCodes[0]!],
       inputContract: 'Phase 1 Git Baseline SHA',
-      outputContract: `${slice.title} Diff`,
+      outputContract: slice.executorKind === 'control' ? 'Read-only module references' : `${slice.title} Diff`,
       fileScope: slice.fileScope,
       gateCommand: null,
       branchCondition: null,

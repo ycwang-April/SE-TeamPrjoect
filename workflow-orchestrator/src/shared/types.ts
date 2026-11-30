@@ -107,6 +107,8 @@ export interface DesignSpecModule {
     'contract' | 'backend' | 'frontend' | 'data' | 'security' | 'integration';
   readonly summary: string;
   readonly artifacts: readonly string[];
+  /** Read-only references supplied separately from the module's write artifacts. */
+  readonly readOnlyArtifacts?: readonly string[];
   readonly relatedFrCodes: readonly string[];
 }
 
@@ -120,6 +122,7 @@ export interface PmDecompositionSlice {
   readonly assignedRole: AgentRole;
   readonly executorKind: ExecutorKind;
   readonly fileScope: readonly string[];
+  readonly readOnlyArtifacts?: readonly string[];
   readonly rationale: string;
 }
 

@@ -2,7 +2,7 @@ import type {WorkflowStepContext, WorkflowStepResult} from '../../workflow-orche
 import type {AgentRequest, HamaAgents} from './agents.ts';
 import {
   agendaSchema, critiqueSchema, dependencySchema, dimensions, evaluationSchema, intakeSchema,
-  localConsensusSchema, proposalDraftSchema, proposalSchema, prdSchema,
+  localConsensusSchema, proposalDraftSchemaForSources, proposalSchema, prdSchema,
   type Artifact, type ArtifactRef, type Decision, type DependencyMap, type Dimension,
   type Evaluation, type GateKind, type HumanGate, type Intake, type Issue, type LocalConsensus, type Prd,
   type Proposal, type StartInput,
@@ -193,10 +193,17 @@ export class HamaPipeline {
     const feedback = this.db.latest<Rework>(this.id, 'rework')?.data;
     const shared = {issue, round, evidence: intake.data, dependency, previous, feedback, clarifications,
       base: intake.data.intake.requirements.find(row => row.id === issue.baseId)};
+    const allowedSourceIds = intake.data.source.map(source => source.id);
+    const allowedSources = new Set(allowedSourceIds);
+    const proposeSchema = proposalDraftSchemaForSources(allowedSourceIds);
     const proposals = await Promise.allSettled(roles.map(async role => ({
-      roleId: role.id, ...await this.call('propose', role.id, shared, proposalDraftSchema,
-        value => requireValid(value.sources.every(id => intake.data.source.some(source => source.id === id)),
-          '提案须引用已存在的来源'), role.instructions),
+      roleId: role.id, ...await this.call('propose', role.id, {...shared, allowedSourceIds}, proposeSchema, value => {
+        for (const [index, id] of value.sources.entries()) {
+          if (!allowedSources.has(id)) {
+            throw new SchemaError(`请选择本轮原始来源 ID：${allowedSourceIds.join(', ')}。`, `$.sources[${index}]`);
+          }
+        }
+      }, role.instructions),
     })));
     const drafts = unwrap(proposals);
     const critiques = unwrap(await Promise.allSettled(roles.map(async role => {

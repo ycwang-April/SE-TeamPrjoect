@@ -44,9 +44,14 @@ export const dependencySchema = object({relations: array(dependencyItem, 0, 36),
 export const agendaSchema = object({
   issues: array(object({baseId: identifier, title: line, owner: identifier, blockers: lines}), 1, 12),
 });
-export const proposalDraftSchema = object({
-  proposal: string(), rationale: string(), assumptions: lines, sources,
-});
+export function proposalDraftSchemaForSources(allowedIds?: readonly string[]) {
+  // The prompt advertises allowed IDs. The pipeline checks membership after structural parsing.
+  const sourceId = allowedIds
+    ? {...identifier, json: {...identifier.json, enum: allowedIds}}
+    : identifier;
+  return object({proposal: string(), rationale: string(), assumptions: lines, sources: array(sourceId, 1)});
+}
+export const proposalDraftSchema = proposalDraftSchemaForSources();
 export const critiqueSchema = object({
   objections: array(object({roleId: identifier, issue: line, reason: line, suggestion: line})),
 });
